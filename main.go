@@ -141,6 +141,20 @@ func main() {
 					}
 					room.Mutex.RUnlock()
 				}
+
+			case "answer":
+				answerStr, _ := msg["sdp"].(string)
+				answer := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answerStr}
+				if err := peer.PC.SetRemoteDescription(answer); err != nil {
+					log.Println("SetRemoteDesc Answer err:", err)
+					continue
+				}
+
+				// If we had pending negotiations (skip due to race/glare), retry now
+				if peer.NegotiationPending {
+					peer.NegotiationPending = false
+					peer.Negotiate()
+				}
 			}
 		}
 	}))

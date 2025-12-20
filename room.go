@@ -63,6 +63,9 @@ func (r *Room) SubscribePeerToTrack(receiver *Peer, remoteTrack *webrtc.TrackRem
 		return nil, err
 	}
 
+	// Trigger negotiation so the receiver knows about the new track
+	receiver.Negotiate()
+
 	// Read RTCP from receiver for this track (PLI/REMB) and forward to source
 	go func() {
 		rtcpBuf := make([]byte, 1500)

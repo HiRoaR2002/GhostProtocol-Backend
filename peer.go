@@ -80,3 +80,37 @@ func NewPeer(id string, role Role, conn *websocket.Conn, publicIP string, udpMin
 
 	return peer, nil
 }
+
+func (p *Peer) Negotiate() {
+	p.Mutex.Lock()
+	defer p.Mutex.Unlock()
+
+	if p.PC.SignalingState() != webrtc.SignalingStateStable {
+		p.NegotiationPending = true
+		return
+	}
+
+	offer, err := p.PC.CreateOffer(nil)
+	if err != nil {
+		log.Println("CreateOffer error:", err)
+		return
+	}
+
+	if err := p.PC.SetLocalDescription(offer); err != nil {
+		log.Println("SetLocalDesc error:", err)
+		return
+	}
+
+	msg := map[string]interface{}{
+		"type": "offer",
+		"sdp":  offer.SDP,
+	}
+
+	p.WSMutex.Lock()
+	if err := p.Conn.WriteJSON(msg); err != nil {
+		log.Println("WS Write error in Negotiate:", err)
+	}
+	p.WSMutex.Unlock()
+
+	p.NegotiationPending = false
+}

@@ -41,7 +41,8 @@ type Peer struct {
 	Track     *webrtc.TrackLocalStaticRTP // Simple track for now, in real SFU this is more complex
     Tracks    map[string]*webrtc.TrackLocalStaticRTP
 	Mutex     sync.RWMutex
-	WSMutex   sync.Mutex
+	WSMutex            sync.Mutex
+	NegotiationPending bool
 }
 
 type Room struct {
