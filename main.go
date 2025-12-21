@@ -1,167 +1,145 @@
 package main
 
 import (
-	"encoding/json"
-	"fmt"
 	"log"
 	"os"
-	"strconv"
 	"sync"
-	"time"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/websocket/v2"
-	"github.com/pion/webrtc/v3"
 )
 
+// P2P Signaling Server
+
+type Client struct {
+	ID   string
+	Conn *websocket.Conn
+	Role string
+}
+
 var (
-	rooms = make(map[string]*Room)
+	// Map RoomID -> Map ClientID -> Client
+	rooms = make(map[string]map[string]*Client)
 	mutex = sync.RWMutex{}
 )
 
 func main() {
 	app := fiber.New()
-	
 	app.Use(cors.New())
+
+	app.Use("/ws", func(c *fiber.Ctx) error {
+		if websocket.IsWebSocketUpgrade(c) {
+			return c.Next()
+		}
+		return fiber.ErrUpgradeRequired
+	})
 
 	app.Get("/ws/:room", websocket.New(func(c *websocket.Conn) {
 		roomCode := c.Params("room")
-		roleStr := c.Query("role")
+		clientID := c.Query("id")
+		role := c.Query("role")
 
-		mutex.Lock()
-		room, ok := rooms[roomCode]
-		if !ok {
-			room = NewRoom(roomCode)
-			rooms[roomCode] = room
-		}
-		mutex.Unlock()
-
-		peerID := c.Query("id")
-		if peerID == "" {
-			peerID = fmt.Sprintf("%d", time.Now().UnixNano())
-		}
-		
-		role := CANDIDATE
-		if roleStr == "INTERVIEWER" {
-			role = INTERVIEWER
-		}
-
-		// Read Deployment Config
-		publicIP := os.Getenv("PUBLIC_IP")
-		udpMinStr := os.Getenv("UDP_MIN")
-		udpMaxStr := os.Getenv("UDP_MAX")
-		
-		var udpMin, udpMax uint16
-		if udpMinStr != "" && udpMaxStr != "" {
-			min, _ := strconv.Atoi(udpMinStr)
-			max, _ := strconv.Atoi(udpMaxStr)
-			udpMin = uint16(min)
-			udpMax = uint16(max)
-		}
-
-		peer, err := NewPeer(peerID, role, c, publicIP, udpMin, udpMax)
-		if err != nil {
-			log.Println("NewPeer error:", err)
+		if clientID == "" {
 			return
 		}
 
-		room.AddPeer(peer)
-		defer room.RemovePeer(peer.ID)
-		defer peer.PC.Close()
+		client := &Client{
+			ID:   clientID,
+			Conn: c,
+			Role: role,
+		}
 
-		log.Printf("Peer %s joined Room %s as %s", peerID, roomCode, role)
+		// Add to Room
+		mutex.Lock()
+		if _, ok := rooms[roomCode]; !ok {
+			rooms[roomCode] = make(map[string]*Client)
+		}
+		rooms[roomCode][clientID] = client
+		
+		// Notify others in room
+		// Using a slice to hold other peers to avoid locking issues during send
+		var otherPeers []*Client
+		for id, p := range rooms[roomCode] {
+			if id != clientID {
+				otherPeers = append(otherPeers, p)
+			}
+		}
+		mutex.Unlock()
 
-		// Handle Incoming Tracks
-		peer.PC.OnTrack(func(remoteTrack *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-			log.Printf("Peer %s published track %s", peerID, remoteTrack.ID())
-			
-			// Start the Privacy Router Loop for this track
-			// This logic handles fan-out to other peers in the room
-			go room.BroadcastLoop(peer, remoteTrack)
-		})
+		log.Printf("Client %s joined room %s", clientID, roomCode)
 
-		// Read Signals
+		// 1. Tell existing peers about new user
+		for _, p := range otherPeers {
+			p.Conn.WriteJSON(map[string]interface{}{
+				"type": "user-joined",
+				"id":   clientID,
+				"role": role,
+			})
+		}
+
+		// 2. Tell new user about existing peers
+		// (Optional, usually existing peers will initiate connection upon seeing 'user-joined')
+
+		// Message Loop
 		var msg map[string]interface{}
 		for {
 			if err := c.ReadJSON(&msg); err != nil {
-				log.Println("WS Read Err:", err)
+				log.Println("Read error:", err)
 				break
 			}
 
-			typ, _ := msg["type"].(string)
-
-			switch typ {
-			case "offer":
-				offerStr, _ := msg["sdp"].(string)
-				offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offerStr}
-				if err := peer.PC.SetRemoteDescription(offer); err != nil {
-					log.Println("SetRemoteDesc err:", err)
-					continue
+			// Signaling Routing
+			// Expects: { type: "offer"|"answer"|"candidate", target: "targetIP", payload: ... }
+			targetID, _ := msg["target"].(string)
+			
+			if targetID != "" {
+				mutex.RLock()
+				target, ok := rooms[roomCode][targetID]
+				mutex.RUnlock()
+				if ok {
+					// Add sender ID to message so target knows who it's from
+					msg["sender"] = clientID
+					target.Conn.WriteJSON(msg)
 				}
-				
-				answer, err := peer.PC.CreateAnswer(nil)
-				if err != nil {
-					log.Println("CreateAnswer err:", err)
-					continue
-				}
-				
-				if err := peer.PC.SetLocalDescription(answer); err != nil {
-					log.Println("SetLocalDesc err:", err)
-					continue
-				}
-				
-				peer.WSMutex.Lock()
-				c.WriteJSON(map[string]interface{}{
-					"type": "answer",
-					"sdp":  answer.SDP,
-				})
-				peer.WSMutex.Unlock()
-
-			case "candidate":
-				candStr, _ := msg["candidate"].(map[string]interface{})
-				candJSON, _ := json.Marshal(candStr)
-				cand := webrtc.ICECandidateInit{}
-				json.Unmarshal(candJSON, &cand)
-				peer.PC.AddICECandidate(cand)
-
-			case "toggle_privacy":
-				if peer.Role == INTERVIEWER {
-					isActive := room.TogglePrivacyMode(peer.ID)
-					// Broadcast state to all peers
-					broadcastMsg := map[string]interface{}{
-						"type": "privacy_state_change",
-						"is_active": isActive,
+			} else if msg["type"] == "toggle_privacy" {
+				// Broadcast privacy changes
+				mutex.RLock()
+				for id, p := range rooms[roomCode] {
+					if id != clientID {
+						msg["sender"] = clientID
+						p.Conn.WriteJSON(msg) // Broadcast
 					}
-					
-					room.Mutex.RLock()
-					for _, p := range room.Peers {
-						p.WSMutex.Lock()
-						p.Conn.WriteJSON(broadcastMsg)
-						p.WSMutex.Unlock()
-					}
-					room.Mutex.RUnlock()
 				}
-
-			case "answer":
-				answerStr, _ := msg["sdp"].(string)
-				answer := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answerStr}
-				if err := peer.PC.SetRemoteDescription(answer); err != nil {
-					log.Println("SetRemoteDesc Answer err:", err)
-					continue
-				}
-
-				// If we had pending negotiations (skip due to race/glare), retry now
-				if peer.NegotiationPending {
-					peer.NegotiationPending = false
-					peer.Negotiate()
-				}
+				mutex.RUnlock()
 			}
 		}
+
+		// Cleanup
+		mutex.Lock()
+		if _, ok := rooms[roomCode]; ok {
+			delete(rooms[roomCode], clientID)
+			if len(rooms[roomCode]) == 0 {
+				delete(rooms, roomCode)
+			}
+		}
+		mutex.Unlock()
+		
+		// Notify others
+		mutex.RLock()
+		if peers, ok := rooms[roomCode]; ok {
+			for _, p := range peers {
+				p.Conn.WriteJSON(map[string]interface{}{
+					"type": "user-left",
+					"id":   clientID,
+				})
+			}
+		}
+		mutex.RUnlock()
 	}))
 
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "3000"
 	}
-	log.Fatal(app.Listen(":" + port))
+	app.Listen(":" + port)
 }
